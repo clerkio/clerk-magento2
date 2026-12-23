@@ -2,6 +2,7 @@
 
 namespace Clerk\Clerk\Model;
 
+use Magento\Authorization\Model\UserContextInterface;
 use Magento\Framework\App\State;
 use Psr\Log\LoggerInterface;
 
@@ -29,9 +30,19 @@ class DeferredProductSync
     protected $logger;
 
     /**
+     * UserContextInterface::USER_TYPE_CUSTOMER
+     */
+    const USER_TYPE_CUSTOMER = 3;
+
+    /**
      * @var State
      */
     protected $appState;
+
+    /**
+     * @var UserContextInterface
+     */
+    protected $userContext;
 
     /**
      * Product IDs waiting to be synced, keyed by store ID.
@@ -49,12 +60,14 @@ class DeferredProductSync
         ProductRealtimeSynchronizer $productRealtimeSynchronizer,
         GuestCustomerContext $guestCustomerContext,
         LoggerInterface $logger,
-        State $appState
+        State $appState,
+        UserContextInterface $userContext
     ) {
         $this->productRealtimeSynchronizer = $productRealtimeSynchronizer;
         $this->guestCustomerContext = $guestCustomerContext;
         $this->logger = $logger;
         $this->appState = $appState;
+        $this->userContext = $userContext;
     }
 
     /**
@@ -72,8 +85,8 @@ class DeferredProductSync
             return;
         }
 
-        // Only a storefront request has a buyer whose prices could leak; elsewhere the session must not be started.
-        if ($this->isFrontend()) {
+        // Only a buyer's request can leak their prices; an integration's API call must not start a session.
+        if ($this->mayHaveBuyer()) {
             try {
                 $this->guestCustomerContext->capture();
             } catch (\Throwable $e) {
@@ -159,12 +172,25 @@ class DeferredProductSync
     /**
      * @return bool
      */
-    protected function isFrontend()
+    protected function mayHaveBuyer()
     {
         try {
-            return $this->appState->getAreaCode() === 'frontend';
+            $area = $this->appState->getAreaCode();
         } catch (\Throwable $e) {
             // No area set (some CLI and setup paths): there is no buyer either.
+            return false;
+        }
+        if ($area === 'frontend') {
+            return true;
+        }
+        if (in_array($area, ['adminhtml', 'crontab'], true)) {
+            return false;
+        }
+        // REST, SOAP and GraphQL: a logged-in buyer (Luma's carts/mine checkout, a PWA's GraphQL order) is in the
+        // customer session; an integration or admin token call like StoreFeeder's has no buyer.
+        try {
+            return (int)$this->userContext->getUserType() === self::USER_TYPE_CUSTOMER;
+        } catch (\Throwable $e) {
             return false;
         }
     }

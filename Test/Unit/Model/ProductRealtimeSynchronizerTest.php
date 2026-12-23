@@ -200,6 +200,22 @@ class ProductRealtimeSynchronizerTest extends TestCase
         $this->assertSame(range(1, 120), array_merge(...$api->batches));
     }
 
+    public function testProductWhoseDataCannotBeBuiltIsLeftOutOfTheBatch(): void
+    {
+        // The adapter logs and returns null when a product fails to build; Clerk would reject the whole batch.
+        [$sync, $api] = $this->synchronizer([10 => $this->product(10, true), 11 => $this->product(11, true), 12 => $this->product(12, true)], [10 => true, 11 => true, 12 => true]);
+        $this->setProperty($sync, 'productAdapter', new class {
+            public function getInfoForItem($product, $scope, $scopeId)
+            {
+                return $product->getId() === 11 ? null : ['id' => $product->getId()];
+            }
+        });
+
+        $sync->syncProductIds([10, 11, 12], 1);
+
+        $this->assertSame([[10, 12]], $api->batches);
+    }
+
     public function testSingleProductSaveStillSendsOneCall(): void
     {
         [$sync, $api] = $this->synchronizer([10 => $this->product(10, true, self::VISIBLE_BOTH, Status::STATUS_ENABLED, 'simple', [1, 2])], [10 => true]);

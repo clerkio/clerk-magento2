@@ -66,6 +66,11 @@ class StockChangeTracker
         $row = $this->before[$key] ?? null;
         unset($this->before[$key]);
 
-        return !LegacyStockSnapshot::isSame($row, $item->getQty(), $item->getIsInStock());
+        $values = [];
+        foreach (LegacyStockSnapshot::ITEM_FIELDS as $field) {
+            // Raw data: getManageStock() resolves the config default and would hide a change of the flag itself.
+            $values[$field] = $item->getData($field);
+        }
+        return !LegacyStockSnapshot::isSame($row, $values);
     }
 }

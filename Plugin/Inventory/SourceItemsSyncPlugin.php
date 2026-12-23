@@ -92,7 +92,7 @@ class SourceItemsSyncPlugin
             $productIds = [];
             foreach ($this->legacyStockSnapshot->get($skus) as $sku => $row) {
                 $previous = is_array($before) ? ($before[$sku] ?? null) : null;
-                if (!LegacyStockSnapshot::isSame($previous, $row['qty'], $row['is_in_stock'])) {
+                if (!LegacyStockSnapshot::isSame($previous, ['qty' => $row['qty'], 'is_in_stock' => $row['is_in_stock']])) {
                     $productIds[] = (int)$row['product_id'];
                 }
             }

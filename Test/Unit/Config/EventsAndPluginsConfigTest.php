@@ -2,28 +2,23 @@
 
 namespace Clerk\Clerk\Test\Unit\Config;
 
-use Clerk\Clerk\Observer\StockItemSaveBeforeObserver;
-use Clerk\Clerk\Observer\StockItemSaveCommitAfterObserver;
+use Clerk\Clerk\Plugin\CatalogInventory\StockItemRepositorySyncPlugin;
 use Clerk\Clerk\Plugin\Inventory\SourceItemsSyncPlugin;
 use PHPUnit\Framework\TestCase;
 
 class EventsAndPluginsConfigTest extends TestCase
 {
-    public function testStockObserverListensAfterCommit(): void
+    public function testStockItemSavesAreCaughtOnTheRepository(): void
     {
-        $xpath = $this->load('etc/events.xml');
+        $xpath = $this->load('etc/di.xml');
 
-        $observers = $xpath->query('//event[@name="cataloginventory_stock_item_save_commit_after"]/observer/@instance');
-        $this->assertSame(1, $observers->length);
-        $this->assertSame(StockItemSaveCommitAfterObserver::class, $observers->item(0)->nodeValue);
-        $before = $xpath->query('//event[@name="cataloginventory_stock_item_save_before"]/observer/@instance');
-        $this->assertSame(1, $before->length);
-        $this->assertSame(StockItemSaveBeforeObserver::class, $before->item(0)->nodeValue);
-        $this->assertSame(
-            0,
-            $xpath->query('//event[@name="cataloginventory_stock_item_save_after"]')->length,
-            'the in-transaction save event would push before commit'
-        );
+        $plugins = $xpath->query('//type[@name="Magento\CatalogInventory\Api\StockItemRepositoryInterface"]/plugin');
+        $this->assertSame(1, $plugins->length);
+        $this->assertSame(StockItemRepositorySyncPlugin::class, $plugins->item(0)->getAttribute('type'));
+
+        // With MSI the stock item save runs inside MSI's own transaction, so these events never fire after commit.
+        $events = $this->load('etc/events.xml');
+        $this->assertSame(0, $events->query('//event[starts-with(@name, "cataloginventory_stock_item_save")]')->length);
     }
 
     public function testInventoryPluginRunsAfterMagentosLegacySync(): void

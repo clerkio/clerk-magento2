@@ -81,15 +81,33 @@ class Api
      */
     public function addProducts(array $products, $store_id = null)
     {
+        $products = array_values($products);
         if (empty($products)) {
             return;
         }
+        $ids = array_map(fn ($product) => $product['id'] ?? null, $products);
 
         try {
-            $this->post('product/add', ['products' => array_values($products)], $store_id);
-            $this->clerk_logger->log('Added Products', ['count' => count($products)]);
+            $response = $this->post('product/add', ['products' => $products], $store_id);
+            $decoded = is_string($response) ? json_decode($response, true) : null;
+            if (is_array($decoded) && ($decoded['status'] ?? null) === 'ok') {
+                $this->clerk_logger->log('Added Products', ['ids' => $ids]);
+                return;
+            }
+
+            // Clerk rejects the whole request when one product is invalid; resend one by one so only that one is lost.
+            // No answer at all (timeout, network) is not retried: one by one would only multiply the wait.
+            if (is_array($decoded) && count($products) > 1) {
+                $this->clerk_logger->error('Adding Products Error, retrying one by one', ['ids' => $ids, 'response' => $decoded]);
+                foreach ($products as $product) {
+                    $this->addProduct($product, $store_id);
+                }
+                return;
+            }
+
+            $this->clerk_logger->error('Adding Products Error', ['ids' => $ids, 'response' => $response]);
         } catch (\Exception $e) {
-            $this->clerk_logger->error('Adding Products Error', ['error' => $e->getMessage()]);
+            $this->clerk_logger->error('Adding Products Error', ['ids' => $ids, 'error' => $e->getMessage()]);
         }
     }
 
@@ -100,7 +118,7 @@ class Api
      * @param array $params
      * @throws \Exception
      */
-    private function post($endpoint, $params = [], $store_id = null)
+    protected function post($endpoint, $params = [], $store_id = null)
     {
         try {
 

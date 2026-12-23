@@ -58,35 +58,50 @@ class LegacyStockSnapshot
     }
 
     /**
-     * Quantity and in-stock flag of one stock row, or null when it does not exist.
+     * The stock fields Clerk's sync depends on for one stock row, or null when it does not exist.
      *
      * @param int|string $itemId
-     * @return array{qty: mixed, is_in_stock: mixed}|null
+     * @return array|null
      */
     public function getItem($itemId)
     {
         $connection = $this->resourceConnection->getConnection();
         $row = $connection->fetchRow(
             $connection->select()
-                ->from($this->resourceConnection->getTableName('cataloginventory_stock_item'), ['qty', 'is_in_stock'])
+                ->from($this->resourceConnection->getTableName('cataloginventory_stock_item'), self::ITEM_FIELDS)
                 ->where('item_id = ?', (int)$itemId)
         );
         return $row ?: null;
     }
 
     /**
-     * Whether a stored row already holds this quantity and in-stock flag. A missing row or value is never the same.
+     * Stock item fields that change what Clerk receives: the quantity, and whether the product is salable.
+     */
+    const ITEM_FIELDS = ['qty', 'is_in_stock', 'manage_stock', 'use_config_manage_stock'];
+
+    /**
+     * Whether a stored row already holds these values. A missing row or value is never the same.
      *
      * @param array|null $row
-     * @param mixed $qty
-     * @param mixed $isInStock
+     * @param array $values field => value, from ITEM_FIELDS
      * @return bool
      */
-    public static function isSame($row, $qty, $isInStock)
+    public static function isSame($row, array $values)
     {
-        if (!$row || $row['qty'] === null || $row['is_in_stock'] === null) {
+        if (!$row) {
             return false;
         }
-        return (float)$row['qty'] === (float)$qty && (bool)(int)$row['is_in_stock'] === (bool)(int)$isInStock;
+        foreach ($values as $field => $value) {
+            if (!isset($row[$field]) || $value === null) {
+                return false;
+            }
+            $same = $field === 'qty'
+                ? (float)$row[$field] === (float)$value
+                : (bool)(int)$row[$field] === (bool)(int)$value;
+            if (!$same) {
+                return false;
+            }
+        }
+        return true;
     }
 }

@@ -289,7 +289,12 @@ class ProductRealtimeSynchronizer
         }
 
         // Built now, inside the store's emulation; sent in batches so a bulk stock update is a few requests, not hundreds.
-        $this->batch[$storeId][] = $this->productAdapter->getInfoForItem($product, 'store', $storeId);
+        $info = $this->productAdapter->getInfoForItem($product, 'store', $storeId);
+        if (!is_array($info) || !isset($info['id'])) {
+            // The adapter logged why; sending it would make Clerk reject the whole batch.
+            return;
+        }
+        $this->batch[$storeId][] = $info;
         if (count($this->batch[$storeId]) >= self::BATCH_SIZE) {
             $this->sendBatch($storeId);
         }
