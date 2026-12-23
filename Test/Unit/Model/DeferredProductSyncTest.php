@@ -5,6 +5,8 @@ namespace Clerk\Clerk\Test\Unit\Model;
 use Clerk\Clerk\Model\DeferredProductSync;
 use Clerk\Clerk\Model\GuestCustomerContext;
 use Clerk\Clerk\Model\ProductRealtimeSynchronizer;
+use Magento\Authorization\Model\UserContextInterface;
+use Magento\Framework\App\State;
 use PHPUnit\Framework\TestCase;
 use Psr\Log\LoggerInterface;
 
@@ -81,22 +83,127 @@ class DeferredProductSyncTest extends TestCase
         $this->assertSame([[[10], 1]], $synchronizer->calls);
     }
 
+    public function testIntegrationAndAdminCallsDoNotStartACustomerSession(): void
+    {
+        // StoreFeeder's REST call (integration token), an admin save or cron has no buyer; reading would start a session.
+        $cases = [
+            ['webapi_rest', UserContextInterface::USER_TYPE_INTEGRATION],
+            ['webapi_rest', UserContextInterface::USER_TYPE_ADMIN],
+            ['webapi_rest', UserContextInterface::USER_TYPE_GUEST],
+            ['graphql', UserContextInterface::USER_TYPE_GUEST],
+            ['adminhtml', UserContextInterface::USER_TYPE_ADMIN],
+            ['crontab', null],
+            [null, null],
+        ];
+        foreach ($cases as [$area, $userType]) {
+            $guest = $this->guestContext();
+            $synchronizer = $this->synchronizer();
+            $sync = $this->deferredSync($synchronizer, $this->logger(), false, $guest, $area, $userType);
+
+            $sync->add([10], 0);
+            $sync->flush();
+
+            $this->assertSame(0, $guest->captures, (string)$area);
+            $this->assertSame([[[10], 0]], $synchronizer->calls, (string)$area);
+        }
+    }
+
+    public function testBuyerIsCapturedOnStorefrontRestAndGraphQlCheckouts(): void
+    {
+        // Luma places orders through REST carts/mine and PWA through GraphQL; both carry the buyer in the session.
+        $cases = [
+            ['frontend', null],
+            ['webapi_rest', UserContextInterface::USER_TYPE_CUSTOMER],
+            ['graphql', UserContextInterface::USER_TYPE_CUSTOMER],
+        ];
+        foreach ($cases as [$area, $userType]) {
+            $guest = $this->guestContext();
+            $this->deferredSync($this->synchronizer(), $this->logger(), false, $guest, $area, $userType)->add([10], 1);
+
+            $this->assertSame(1, $guest->captures, $area);
+        }
+    }
+
+    public function testGraphQlOrderFromLoggedInBuyerIsSyncedAsGuest(): void
+    {
+        // The tester's case: a PWA places an order through GraphQL as a logged-in B2B buyer.
+        $guest = $this->guestContext();
+        $synchronizer = $this->synchronizer(null, $guest);
+        $sync = $this->deferredSync($synchronizer, $this->logger(), false, $guest, 'graphql', UserContextInterface::USER_TYPE_CUSTOMER);
+
+        $sync->add([10], 1);
+        $sync->flush();
+
+        $this->assertSame(1, $guest->captures, 'the GraphQL buyer is captured during the request');
+        $this->assertSame([true], $synchronizer->ranAsGuest, 'prices are computed as a guest, not as the buyer');
+    }
+
+    public function testAllStoresQueueCoversSingleStoreQueues(): void
+    {
+        // An order (store 1) and a stock save (all stores) for product 10 in one request.
+        $synchronizer = $this->synchronizer();
+        $sync = $this->deferredSync($synchronizer, $this->logger(), false);
+
+        $sync->add([10, 11], 1);
+        $sync->add([10, 12], 0);
+        $sync->add([10], 2);
+        $sync->flush();
+
+        $this->assertSame([
+            [[11], 1],
+            [[10, 12], 0],
+        ], $synchronizer->calls);
+    }
+
     private function deferredSync(
         ProductRealtimeSynchronizer $synchronizer,
         LoggerInterface $logger,
         bool $cli,
-        ?GuestCustomerContext $guest = null
+        ?GuestCustomerContext $guest = null,
+        ?string $area = 'frontend',
+        ?int $userType = null
     ): DeferredProductSync {
-        return new class ($synchronizer, $guest ?? $this->guestContext(), $logger, $cli) extends DeferredProductSync {
+        $userContext = new class ($userType) implements UserContextInterface {
+            public function __construct(private ?int $userType)
+            {
+            }
+
+            public function getUserId()
+            {
+                return null;
+            }
+
+            public function getUserType()
+            {
+                return $this->userType;
+            }
+        };
+        $state = new class ($area) extends State {
+            public function __construct(private ?string $area)
+            {
+            }
+
+            public function getAreaCode()
+            {
+                if ($this->area === null) {
+                    throw new \RuntimeException('Area code is not set');
+                }
+                return $this->area;
+            }
+        };
+
+        return new class ($synchronizer, $guest ?? $this->guestContext(), $logger, $state, $userContext, $cli) extends DeferredProductSync {
             public int $shutdownRegistrations = 0;
 
             public function __construct(
                 ProductRealtimeSynchronizer $synchronizer,
                 GuestCustomerContext $guest,
                 LoggerInterface $logger,
+                State $state,
+                UserContextInterface $userContext,
                 private bool $cli
             ) {
-                parent::__construct($synchronizer, $guest, $logger);
+                parent::__construct($synchronizer, $guest, $logger, $state, $userContext);
             }
 
             protected function isCli()

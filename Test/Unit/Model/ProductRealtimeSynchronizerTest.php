@@ -82,7 +82,8 @@ class ProductRealtimeSynchronizerTest extends TestCase
 
         $sync->syncProductIds([11], 1);
 
-        $this->assertSame([['add', 20], ['remove', 11]], $api->calls);
+        // Adds are batched and sent at the end of the sync, removes go out at once.
+        $this->assertSame([['remove', 11], ['add', 20]], $api->calls);
     }
 
     public function testConfigurableWhoseLastChildSoldOutIsRemovedEvenWhenTheIndexIsStale(): void
@@ -135,27 +136,131 @@ class ProductRealtimeSynchronizerTest extends TestCase
         $this->assertSame([['add', 20], ['add', 11]], $api->calls);
     }
 
+    public function testStoreZeroSyncsEveryActiveStoreOfTheProduct(): void
+    {
+        // A stock change is global: Clerk needs it in every active store view, never in the admin store.
+        [$sync, $api, , $log] = $this->synchronizer(
+            [10 => $this->product(10, true, self::VISIBLE_BOTH, Status::STATUS_ENABLED, 'simple', [1, 2, 3])],
+            [10 => true],
+            [],
+            [3]
+        );
+
+        $sync->syncProductIds([10], 0);
+
+        $this->assertSame([['add', 10, 1], ['add', 10, 2]], $api->storeCalls);
+        $this->assertSame([], array_values(array_filter($log->entries, fn ($e) => str_contains($e, 'store 0 forced'))));
+    }
+
+    public function testStoreWithRealTimeUpdatesOffIsSkipped(): void
+    {
+        [$sync, $api] = $this->synchronizer(
+            [10 => $this->product(10, true, self::VISIBLE_BOTH, Status::STATUS_ENABLED, 'simple', [1, 2])],
+            [10 => true],
+            [],
+            [],
+            [2]
+        );
+
+        $sync->syncProductIds([10], 0);
+
+        $this->assertSame([['add', 10, 1]], $api->storeCalls);
+    }
+
+    public function testParentOfSeveralRestockedChildrenIsSentOncePerStore(): void
+    {
+        [$sync, $api] = $this->synchronizer(
+            [
+                11 => $this->product(11, true, self::NOT_VISIBLE, Status::STATUS_ENABLED, 'simple', [1, 2]),
+                12 => $this->product(12, true, self::NOT_VISIBLE, Status::STATUS_ENABLED, 'simple', [1, 2]),
+                20 => $this->product(20, true, self::VISIBLE_BOTH, Status::STATUS_ENABLED, 'configurable', [1, 2]),
+            ],
+            [11 => true, 12 => true],
+            [11 => [20], 12 => [20]]
+        );
+
+        $sync->syncProductIds([11, 12], 0);
+
+        $this->assertSame([['add', 20, 1], ['add', 20, 2]], $api->storeCalls);
+    }
+
+    public function testManyProductsAreSentInBatches(): void
+    {
+        $products = [];
+        $stock = [];
+        for ($id = 1; $id <= 120; $id++) {
+            $products[$id] = $this->product($id, true);
+            $stock[$id] = true;
+        }
+        [$sync, $api] = $this->synchronizer($products, $stock);
+
+        $sync->syncProductIds(array_keys($products), 1);
+
+        $this->assertSame([50, 50, 20], array_map('count', $api->batches));
+        $this->assertSame(range(1, 120), array_merge(...$api->batches));
+    }
+
+    public function testProductWhoseDataCannotBeBuiltIsLeftOutOfTheBatch(): void
+    {
+        // The adapter logs and returns null when a product fails to build; Clerk would reject the whole batch.
+        [$sync, $api] = $this->synchronizer([10 => $this->product(10, true), 11 => $this->product(11, true), 12 => $this->product(12, true)], [10 => true, 11 => true, 12 => true]);
+        $this->setProperty($sync, 'productAdapter', new class {
+            public function getInfoForItem($product, $scope, $scopeId)
+            {
+                return $product->getId() === 11 ? null : ['id' => $product->getId()];
+            }
+        });
+
+        $sync->syncProductIds([10, 11, 12], 1);
+
+        $this->assertSame([[10, 12]], $api->batches);
+    }
+
+    public function testSingleProductSaveStillSendsOneCall(): void
+    {
+        [$sync, $api] = $this->synchronizer([10 => $this->product(10, true, self::VISIBLE_BOTH, Status::STATUS_ENABLED, 'simple', [1, 2])], [10 => true]);
+
+        $sync->syncProduct($this->product(10, true, self::VISIBLE_BOTH, Status::STATUS_ENABLED, 'simple', [1, 2]), 0);
+
+        $this->assertSame([[10], [10]], $api->batches);
+        $this->assertSame([['add', 10, 1], ['add', 10, 2]], $api->storeCalls);
+    }
+
     /**
      * @param array<int, object> $products
      * @param array<int, bool> $stock product ID => is_in_stock of a managed stock item; missing = no managed stock
      * @param array<int, int[]> $parents child ID => configurable parent IDs
+     * @param int[] $inactiveStores
+     * @param int[] $realtimeOffStores
      */
-    private function synchronizer(array $products, array $stock = [], array $parents = []): array
-    {
+    private function synchronizer(
+        array $products,
+        array $stock = [],
+        array $parents = [],
+        array $inactiveStores = [],
+        array $realtimeOffStores = []
+    ): array {
         $log = new class {
             public array $entries = [];
         };
         $api = new class {
             public array $calls = [];
+            public array $storeCalls = [];
+            public array $batches = [];
 
-            public function addProduct($params, $storeId)
+            public function addProducts(array $products, $storeId)
             {
-                $this->calls[] = ['add', $params['id']];
+                $this->batches[] = array_map(fn ($p) => $p['id'], $products);
+                foreach ($products as $params) {
+                    $this->calls[] = ['add', $params['id']];
+                    $this->storeCalls[] = ['add', $params['id'], $storeId];
+                }
             }
 
             public function removeProduct($productId, $storeId)
             {
                 $this->calls[] = ['remove', $productId];
+                $this->storeCalls[] = ['remove', $productId, $storeId];
             }
         };
         $repository = new class ($products, $log) {
@@ -214,11 +319,15 @@ class ProductRealtimeSynchronizerTest extends TestCase
                 };
             }
         };
-        $config = new class {
+        $config = new class ($realtimeOffStores) {
+            public function __construct(private array $realtimeOffStores)
+            {
+            }
+
             public function getValue($path, $scope = null, $scopeId = null)
             {
                 return [
-                    Config::XML_PATH_PRODUCT_SYNCHRONIZATION_REAL_TIME_ENABLED => '1',
+                    Config::XML_PATH_PRODUCT_SYNCHRONIZATION_REAL_TIME_ENABLED => in_array($scopeId, $this->realtimeOffStores) ? '0' : '1',
                     Config::XML_PATH_PRODUCT_SYNCHRONIZATION_VISIBILITY => '4',
                     Config::XML_PATH_PRODUCT_SYNCHRONIZATION_SALABLE_ONLY => '1',
                 ][$path] ?? null;
@@ -267,7 +376,28 @@ class ProductRealtimeSynchronizerTest extends TestCase
             }
         };
 
+        $storeManager = new class ($inactiveStores) {
+            public function __construct(private array $inactiveStores)
+            {
+            }
+
+            public function getStore($storeId)
+            {
+                return new class (!in_array($storeId, $this->inactiveStores)) {
+                    public function __construct(private bool $active)
+                    {
+                    }
+
+                    public function isActive()
+                    {
+                        return $this->active;
+                    }
+                };
+            }
+        };
+
         $sync = (new ReflectionClass(ProductRealtimeSynchronizer::class))->newInstanceWithoutConstructor();
+        $this->setProperty($sync, 'storeManager', $storeManager);
         $this->setProperty($sync, 'api', $api);
         $this->setProperty($sync, 'productRepository', $repository);
         $this->setProperty($sync, 'stockRegistryStorage', $storage);
@@ -289,21 +419,28 @@ class ProductRealtimeSynchronizerTest extends TestCase
         bool $salable,
         int $visibility = self::VISIBLE_BOTH,
         int $status = Status::STATUS_ENABLED,
-        string $type = 'simple'
+        string $type = 'simple',
+        array $storeIds = [1]
     ): object {
-        return new class ($id, $salable, $visibility, $status, $type) {
+        return new class ($id, $salable, $visibility, $status, $type, $storeIds) {
             public function __construct(
                 private int $id,
                 private bool $salable,
                 private int $visibility,
                 private int $status,
-                private string $type
+                private string $type,
+                private array $storeIds
             ) {
             }
 
             public function getId()
             {
                 return $this->id;
+            }
+
+            public function getStoreIds()
+            {
+                return $this->storeIds;
             }
 
             public function getTypeId()
