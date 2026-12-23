@@ -20,6 +20,18 @@ use Magento\Store\Model\StoreManagerInterface;
 class ProductRealtimeSynchronizer
 {
     /**
+     * Most products sent to Clerk in one product/add request.
+     */
+    const BATCH_SIZE = 50;
+
+    /**
+     * Product data waiting to be sent, keyed by store ID.
+     *
+     * @var array
+     */
+    protected $batch = [];
+
+    /**
      * @var ProductModelGrouped
      */
     protected $_productModelGrouped;
@@ -114,27 +126,23 @@ class ProductRealtimeSynchronizer
         }
         $this->pushed = [];
 
-        if ($storeId == 0) {
-            foreach ($product->getStoreIds() as $productStoreId) {
-                try {
-                    if (!$this->storeManager->getStore($productStoreId)->isActive()) {
-                        continue;
-                    }
-                    $this->syncProductForStore($this->loadProduct($product->getId(), $productStoreId), $productStoreId);
-                } catch (NoSuchEntityException $e) {
-                }
-            }
-            return;
-        }
-
         try {
-            $this->syncProductForStore($this->loadProduct($product->getId(), $storeId), $storeId);
-        } catch (NoSuchEntityException $e) {
+            if ($storeId == 0) {
+                $this->syncInAllStores($product);
+                return;
+            }
+
+            try {
+                $this->syncProductForStore($this->loadProduct($product->getId(), $storeId), $storeId);
+            } catch (NoSuchEntityException $e) {
+            }
+        } finally {
+            $this->sendBatches();
         }
     }
 
     /**
-     * Sync products by ID for a single store (order / credit memo).
+     * Sync products by ID. Store ID 0 (a stock change) updates every store each product is assigned to.
      *
      * @param int[] $productIds
      * @param int|string $storeId
@@ -144,11 +152,62 @@ class ProductRealtimeSynchronizer
     {
         $productIds = array_unique(array_filter($productIds));
         $this->pushed = [];
-        foreach ($productIds as $productId) {
+        try {
+            foreach ($productIds as $productId) {
+                try {
+                    if ($storeId == 0) {
+                        // Only read for its store assignments; each store loads its own fresh copy.
+                        $this->syncInAllStores($this->productRepository->getById($productId));
+                        continue;
+                    }
+                    $this->syncProductForStore($this->loadProduct($productId, $storeId), $storeId);
+                } catch (NoSuchEntityException $e) {
+                }
+            }
+        } finally {
+            $this->sendBatches();
+        }
+    }
+
+    /**
+     * @param ProductModel|ProductInterface $product
+     * @return void
+     */
+    protected function syncInAllStores($product)
+    {
+        foreach ($product->getStoreIds() as $productStoreId) {
             try {
-                $this->syncProductForStore($this->loadProduct($productId, $storeId), $storeId);
+                if (!$this->storeManager->getStore($productStoreId)->isActive()) {
+                    continue;
+                }
+                $this->syncProductForStore($this->loadProduct($product->getId(), $productStoreId), $productStoreId);
             } catch (NoSuchEntityException $e) {
             }
+        }
+    }
+
+    /**
+     * Send every product collected for a store, in requests of at most BATCH_SIZE products.
+     *
+     * @param int|string $storeId
+     * @return void
+     */
+    protected function sendBatch($storeId)
+    {
+        $products = $this->batch[$storeId] ?? [];
+        unset($this->batch[$storeId]);
+        if ($products) {
+            $this->api->addProducts($products, $storeId);
+        }
+    }
+
+    /**
+     * @return void
+     */
+    protected function sendBatches()
+    {
+        foreach (array_keys($this->batch) as $storeId) {
+            $this->sendBatch($storeId);
         }
     }
 
@@ -229,10 +288,11 @@ class ProductRealtimeSynchronizer
             }
         }
 
-        $this->api->addProduct(
-            $this->productAdapter->getInfoForItem($product, 'store', $storeId),
-            $storeId
-        );
+        // Built now, inside the store's emulation; sent in batches so a bulk stock update is a few requests, not hundreds.
+        $this->batch[$storeId][] = $this->productAdapter->getInfoForItem($product, 'store', $storeId);
+        if (count($this->batch[$storeId]) >= self::BATCH_SIZE) {
+            $this->sendBatch($storeId);
+        }
     }
 
     /**

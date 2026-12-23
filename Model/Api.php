@@ -73,6 +73,27 @@ class Api
     }
 
     /**
+     * Add several products to one store in a single request
+     *
+     * @param array[] $products
+     * @param int|string $store_id
+     * @return void
+     */
+    public function addProducts(array $products, $store_id = null)
+    {
+        if (empty($products)) {
+            return;
+        }
+
+        try {
+            $this->post('product/add', ['products' => array_values($products)], $store_id);
+            $this->clerk_logger->log('Added Products', ['count' => count($products)]);
+        } catch (\Exception $e) {
+            $this->clerk_logger->error('Adding Products Error', ['error' => $e->getMessage()]);
+        }
+    }
+
+    /**
      * Perform a POST request
      *
      * @param string $endpoint

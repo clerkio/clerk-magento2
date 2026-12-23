@@ -6,6 +6,15 @@ namespace Magento\Framework\App\Action {
     }
 }
 
+namespace Magento\Framework\App {
+    class State
+    {
+        public function getAreaCode()
+        {
+        }
+    }
+}
+
 namespace Magento\Framework\View\Element {
     class Template
     {

@@ -9,6 +9,12 @@
     <event name="sales_model_service_quote_submit_success">
         <observer name="clerk_sales_model_service_quote_submit_success" instance="Clerk\Clerk\Observer\QuoteSubmitSuccessObserver"/>
     </event>
+    <event name="cataloginventory_stock_item_save_before">
+        <observer name="clerk_cataloginventory_stock_item_save_before" instance="Clerk\Clerk\Observer\StockItemSaveBeforeObserver"/>
+    </event>
+    <event name="cataloginventory_stock_item_save_commit_after">
+        <observer name="clerk_cataloginventory_stock_item_save_commit_after" instance="Clerk\Clerk\Observer\StockItemSaveCommitAfterObserver"/>
+    </event>
     <event name="sales_order_creditmemo_save_after">
         <observer name="clerk_sales_order_creditmemo_save_after" instance="Clerk\Clerk\Observer\SalesOrderCreditmemoSaveAfterObserver"/>
     </event>

@@ -5,6 +5,7 @@ namespace Clerk\Clerk\Test\Unit\Model;
 use Clerk\Clerk\Model\DeferredProductSync;
 use Clerk\Clerk\Model\GuestCustomerContext;
 use Clerk\Clerk\Model\ProductRealtimeSynchronizer;
+use Magento\Framework\App\State;
 use PHPUnit\Framework\TestCase;
 use Psr\Log\LoggerInterface;
 
@@ -81,22 +82,75 @@ class DeferredProductSyncTest extends TestCase
         $this->assertSame([[[10], 1]], $synchronizer->calls);
     }
 
+    public function testCustomerSessionIsOnlyReadInTheStorefront(): void
+    {
+        // A StoreFeeder REST call or an admin save has no buyer; reading the session would start one.
+        foreach (['webapi_rest', 'adminhtml', 'crontab', null] as $area) {
+            $guest = $this->guestContext();
+            $synchronizer = $this->synchronizer();
+            $sync = $this->deferredSync($synchronizer, $this->logger(), false, $guest, $area);
+
+            $sync->add([10], 0);
+            $sync->flush();
+
+            $this->assertSame(0, $guest->captures, (string)$area);
+            $this->assertSame([[[10], 0]], $synchronizer->calls, (string)$area);
+        }
+
+        $guest = $this->guestContext();
+        $this->deferredSync($this->synchronizer(), $this->logger(), false, $guest, 'frontend')->add([10], 1);
+        $this->assertSame(1, $guest->captures);
+    }
+
+    public function testAllStoresQueueCoversSingleStoreQueues(): void
+    {
+        // An order (store 1) and a stock save (all stores) for product 10 in one request.
+        $synchronizer = $this->synchronizer();
+        $sync = $this->deferredSync($synchronizer, $this->logger(), false);
+
+        $sync->add([10, 11], 1);
+        $sync->add([10, 12], 0);
+        $sync->add([10], 2);
+        $sync->flush();
+
+        $this->assertSame([
+            [[11], 1],
+            [[10, 12], 0],
+        ], $synchronizer->calls);
+    }
+
     private function deferredSync(
         ProductRealtimeSynchronizer $synchronizer,
         LoggerInterface $logger,
         bool $cli,
-        ?GuestCustomerContext $guest = null
+        ?GuestCustomerContext $guest = null,
+        ?string $area = 'frontend'
     ): DeferredProductSync {
-        return new class ($synchronizer, $guest ?? $this->guestContext(), $logger, $cli) extends DeferredProductSync {
+        $state = new class ($area) extends State {
+            public function __construct(private ?string $area)
+            {
+            }
+
+            public function getAreaCode()
+            {
+                if ($this->area === null) {
+                    throw new \RuntimeException('Area code is not set');
+                }
+                return $this->area;
+            }
+        };
+
+        return new class ($synchronizer, $guest ?? $this->guestContext(), $logger, $state, $cli) extends DeferredProductSync {
             public int $shutdownRegistrations = 0;
 
             public function __construct(
                 ProductRealtimeSynchronizer $synchronizer,
                 GuestCustomerContext $guest,
                 LoggerInterface $logger,
+                State $state,
                 private bool $cli
             ) {
-                parent::__construct($synchronizer, $guest, $logger);
+                parent::__construct($synchronizer, $guest, $logger, $state);
             }
 
             protected function isCli()
