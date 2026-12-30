@@ -301,14 +301,28 @@ class ClerkLogger
     }
 
     /**
+     * Real-time syncs log after the response was sent (fastcgi_finish_request()); header() would then raise
+     * "headers already sent", which Magento turns into an exception that stops the sync.
+     *
+     * @return void
+     */
+    private function sendUserAgentHeader()
+    {
+        if (headers_sent()) {
+            return;
+        }
+        $version = $this->_product_metadata->getVersion();
+        header('User-Agent: ClerkExtensionBot Magento 2/v' . $version . ' clerk/v' . $this->moduleList->getOne('Clerk_Clerk')['setup_version'] . ' PHP/v' . phpversion());
+    }
+
+    /**
      * @param $Message
      * @param $Metadata
      * @throws \Magento\Framework\Exception\FileSystemException
      */
     public function log($Message, $Metadata)
     {
-        $version = $this->_product_metadata->getVersion();
-        header('User-Agent: ClerkExtensionBot Magento 2/v' . $version . ' clerk/v' . $this->moduleList->getOne('Clerk_Clerk')['setup_version'] . ' PHP/v' . phpversion());
+        $this->sendUserAgentHeader();
         if (isset($_SERVER['HTTPS']) && $_SERVER['HTTPS'] === 'on' && isset($_SERVER['HTTP_HOST']) && isset($_SERVER['REQUEST_URI'])) {
 
             $Metadata['uri'] = "https://".$_SERVER['HTTP_HOST'].$_SERVER['REQUEST_URI'];
@@ -385,8 +399,7 @@ class ClerkLogger
      */
     public function error($Message, $Metadata)
     {
-        $version = $this->_product_metadata->getVersion();
-        header('User-Agent: ClerkExtensionBot Magento 2/v' . $version . ' clerk/v' . $this->moduleList->getOne('Clerk_Clerk')['setup_version'] . ' PHP/v' . phpversion());
+        $this->sendUserAgentHeader();
         if (isset($_SERVER['HTTPS']) && $_SERVER['HTTPS'] === 'on' && isset($_SERVER['HTTP_HOST']) && isset($_SERVER['REQUEST_URI'])) {
 
             $Metadata['uri'] = "https://".$_SERVER['HTTP_HOST'].$_SERVER['REQUEST_URI'];
@@ -459,8 +472,7 @@ class ClerkLogger
      */
     public function warn($Message, $Metadata)
     {
-        $version = $this->_product_metadata->getVersion();
-        header('User-Agent: ClerkExtensionBot Magento 2/v' . $version . ' clerk/v' . $this->moduleList->getOne('Clerk_Clerk')['setup_version'] . ' PHP/v' . phpversion());
+        $this->sendUserAgentHeader();
         if (isset($_SERVER['HTTPS']) && $_SERVER['HTTPS'] === 'on' && isset($_SERVER['HTTP_HOST']) && isset($_SERVER['REQUEST_URI'])) {
 
             $Metadata['uri'] = "https://".$_SERVER['HTTP_HOST'].$_SERVER['REQUEST_URI'];

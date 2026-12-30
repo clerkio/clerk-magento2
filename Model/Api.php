@@ -95,9 +95,10 @@ class Api
                 return;
             }
 
-            // Clerk rejects the whole request when one product is invalid; resend one by one so only that one is lost.
-            // No answer at all (timeout, network) is not retried: one by one would only multiply the wait.
-            if (is_array($decoded) && count($products) > 1) {
+            // Clerk rejects the whole request when one product is invalid (ParsingError); resend one by one so only
+            // that one is lost. Other errors (a wrong or missing key, an internal error) would fail for every product
+            // again, and no answer at all (timeout, network) would only multiply the wait.
+            if (is_array($decoded) && ($decoded['type'] ?? null) === 'ParsingError' && count($products) > 1) {
                 $this->clerk_logger->error('Adding Products Error, retrying one by one', ['ids' => $ids, 'response' => $decoded]);
                 foreach ($products as $product) {
                     $this->addProduct($product, $store_id);

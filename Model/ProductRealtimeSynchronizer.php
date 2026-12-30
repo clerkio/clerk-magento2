@@ -132,9 +132,11 @@ class ProductRealtimeSynchronizer
                 return;
             }
 
-            try {
-                $this->syncProductForStore($this->loadProduct($product->getId(), $storeId), $storeId);
-            } catch (NoSuchEntityException $e) {
+            if ($this->isRealtimeEnabled($storeId)) {
+                try {
+                    $this->syncProductForStore($this->loadProduct($product->getId(), $storeId), $storeId);
+                } catch (NoSuchEntityException $e) {
+                }
             }
         } finally {
             $this->sendBatches();
@@ -152,38 +154,76 @@ class ProductRealtimeSynchronizer
     {
         $productIds = array_unique(array_filter($productIds));
         $this->pushed = [];
-        try {
-            foreach ($productIds as $productId) {
-                try {
-                    if ($storeId == 0) {
-                        // Only read for its store assignments; each store loads its own fresh copy.
-                        $this->syncInAllStores($this->productRepository->getById($productId));
-                        continue;
-                    }
-                    $this->syncProductForStore($this->loadProduct($productId, $storeId), $storeId);
-                } catch (NoSuchEntityException $e) {
+        if ($storeId != 0 && !$this->isRealtimeEnabled($storeId)) {
+            return;
+        }
+
+        // One product or store that fails must not cost the others their update; the first error is rethrown at
+        // the end so the caller still logs it.
+        $error = null;
+        foreach ($productIds as $productId) {
+            try {
+                if ($storeId == 0) {
+                    // Only read for its store assignments; each store loads its own fresh copy.
+                    $this->syncInAllStores($this->productRepository->getById($productId));
+                    continue;
                 }
+                $this->syncProductForStore($this->loadProduct($productId, $storeId), $storeId);
+            } catch (NoSuchEntityException $e) {
+            } catch (\Throwable $e) {
+                $error = $error ?: $e;
             }
-        } finally {
+        }
+
+        try {
             $this->sendBatches();
+        } catch (\Throwable $e) {
+            $error = $error ?: $e;
+        }
+        if ($error) {
+            throw $error;
         }
     }
 
     /**
      * @param ProductModel|ProductInterface $product
      * @return void
+     * @throws \Throwable the first store's error, after every other store was synced
      */
     protected function syncInAllStores($product)
     {
+        $error = null;
         foreach ($product->getStoreIds() as $productStoreId) {
             try {
                 if (!$this->storeManager->getStore($productStoreId)->isActive()) {
                     continue;
                 }
+                // Checked before loading: a store view with Real-Time Updates off should cost nothing.
+                if (!$this->isRealtimeEnabled($productStoreId)) {
+                    continue;
+                }
                 $this->syncProductForStore($this->loadProduct($product->getId(), $productStoreId), $productStoreId);
             } catch (NoSuchEntityException $e) {
+            } catch (\Throwable $e) {
+                $error = $error ?: $e;
             }
         }
+        if ($error) {
+            throw $error;
+        }
+    }
+
+    /**
+     * @param int|string $storeId
+     * @return bool
+     */
+    protected function isRealtimeEnabled($storeId)
+    {
+        return (bool)$this->scopeConfig->getValue(
+            Config::XML_PATH_PRODUCT_SYNCHRONIZATION_REAL_TIME_ENABLED,
+            ScopeInterface::SCOPE_STORE,
+            $storeId
+        );
     }
 
     /**
@@ -202,12 +242,23 @@ class ProductRealtimeSynchronizer
     }
 
     /**
+     * Send every store's batch, also when an earlier store's request failed.
+     *
      * @return void
+     * @throws \Throwable the first store's error, after every other store was sent
      */
     protected function sendBatches()
     {
+        $error = null;
         foreach (array_keys($this->batch) as $storeId) {
-            $this->sendBatch($storeId);
+            try {
+                $this->sendBatch($storeId);
+            } catch (\Throwable $e) {
+                $error = $error ?: $e;
+            }
+        }
+        if ($error) {
+            throw $error;
         }
     }
 
@@ -220,11 +271,7 @@ class ProductRealtimeSynchronizer
     {
         $this->emulation->startEnvironmentEmulation($storeId);
         try {
-            if (!$this->scopeConfig->getValue(
-                Config::XML_PATH_PRODUCT_SYNCHRONIZATION_REAL_TIME_ENABLED,
-                ScopeInterface::SCOPE_STORE,
-                $storeId
-            )) {
+            if (!$this->isRealtimeEnabled($storeId)) {
                 return;
             }
 

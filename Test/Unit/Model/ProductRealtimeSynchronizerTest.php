@@ -2,8 +2,10 @@
 
 namespace Clerk\Clerk\Test\Unit\Model;
 
+use Clerk\Clerk\Model\Api;
 use Clerk\Clerk\Model\Config;
 use Clerk\Clerk\Model\ProductRealtimeSynchronizer;
+use Clerk\Clerk\Test\Unit\AfterResponseSent;
 use Magento\Catalog\Model\Product\Attribute\Source\Status;
 use PHPUnit\Framework\TestCase;
 use ReflectionClass;
@@ -224,6 +226,126 @@ class ProductRealtimeSynchronizerTest extends TestCase
 
         $this->assertSame([[10], [10]], $api->batches);
         $this->assertSame([['add', 10, 1], ['add', 10, 2]], $api->storeCalls);
+    }
+
+    public function testStockChangeAfterTheResponseReachesEveryStoreView(): void
+    {
+        // PHP-FPM: the stock sync runs after fastcgi_finish_request(), and every request to Clerk is logged.
+        [$sync] = $this->synchronizer(
+            [10 => $this->product(10, true, self::VISIBLE_BOTH, Status::STATUS_ENABLED, 'simple', [1, 2, 3])],
+            [10 => true]
+        );
+        $api = new class (AfterResponseSent::clerkLogger()) extends Api {
+            public array $requests = [];
+
+            public function __construct($clerkLogger)
+            {
+                $this->clerk_logger = $clerkLogger;
+            }
+
+            protected function post($endpoint, $params = [], $store_id = null)
+            {
+                $this->requests[] = [$endpoint, $store_id];
+                return '{"status": "ok"}';
+            }
+        };
+        $this->setProperty($sync, 'api', $api);
+
+        AfterResponseSent::run(fn () => $sync->syncProductIds([10], 0));
+
+        $this->assertSame([['product/add', 1], ['product/add', 2], ['product/add', 3]], $api->requests);
+    }
+
+    public function testAFailingStoreDoesNotStopTheOtherStores(): void
+    {
+        [$sync, $api] = $this->synchronizer(
+            [10 => $this->product(10, true, self::VISIBLE_BOTH, Status::STATUS_ENABLED, 'simple', [1, 2, 3])],
+            [10 => true]
+        );
+        $failing = new class ($api) {
+            public function __construct(public object $inner)
+            {
+            }
+
+            public function addProducts(array $products, $storeId)
+            {
+                $this->inner->addProducts($products, $storeId);
+                if ($storeId == 1) {
+                    throw new \RuntimeException('store 1 failed');
+                }
+            }
+
+            public function removeProduct($productId, $storeId)
+            {
+                $this->inner->removeProduct($productId, $storeId);
+            }
+        };
+        $this->setProperty($sync, 'api', $failing);
+
+        $error = null;
+        try {
+            $sync->syncProductIds([10], 0);
+        } catch (\RuntimeException $e) {
+            $error = $e->getMessage();
+        }
+
+        $this->assertSame([['add', 10, 1], ['add', 10, 2], ['add', 10, 3]], $api->storeCalls);
+        // Still reported, so the deferred sync logs it.
+        $this->assertSame('store 1 failed', $error);
+    }
+
+    public function testAFailingProductDoesNotStopTheOtherProducts(): void
+    {
+        [$sync, $api] = $this->synchronizer(
+            [
+                10 => $this->product(10, true, self::VISIBLE_BOTH, Status::STATUS_DISABLED),
+                11 => $this->product(11, true),
+            ],
+            [11 => true]
+        );
+        $failing = new class ($api) {
+            public function __construct(public object $inner)
+            {
+            }
+
+            public function addProducts(array $products, $storeId)
+            {
+                $this->inner->addProducts($products, $storeId);
+            }
+
+            public function removeProduct($productId, $storeId)
+            {
+                $this->inner->removeProduct($productId, $storeId);
+                throw new \RuntimeException('remove failed');
+            }
+        };
+        $this->setProperty($sync, 'api', $failing);
+
+        $error = null;
+        try {
+            $sync->syncProductIds([10, 11], 1);
+        } catch (\RuntimeException $e) {
+            $error = $e->getMessage();
+        }
+
+        $this->assertSame([['remove', 10], ['add', 11]], $api->calls);
+        $this->assertSame('remove failed', $error);
+    }
+
+    public function testStoreWithRealTimeUpdatesOffDoesNotLoadTheProduct(): void
+    {
+        [$sync, , , $log] = $this->synchronizer(
+            [10 => $this->product(10, true, self::VISIBLE_BOTH, Status::STATUS_ENABLED, 'simple', [1, 2])],
+            [10 => true],
+            [],
+            [],
+            [1, 2]
+        );
+
+        $sync->syncProductIds([10], 0);
+        $sync->syncProductIds([10], 2);
+
+        $this->assertSame(['load 10 store '], array_values(array_filter($log->entries, fn ($e) => str_starts_with($e, 'load'))));
     }
 
     /**

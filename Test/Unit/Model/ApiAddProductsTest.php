@@ -21,7 +21,7 @@ class ApiAddProductsTest extends TestCase
     {
         // Clerk rejects the whole request when one product is invalid.
         $api = $this->api([
-            '{"status": "error", "type": "syntax", "message": "Syntax error in the following products"}',
+            '{"status": "error", "type": "ParsingError", "message": "Syntax error in the following products: []", "error_reference": ""}',
             '{"status": "ok"}',
             '{"status": "error"}',
             '{"status": "ok"}',
@@ -34,6 +34,22 @@ class ApiAddProductsTest extends TestCase
             $api->requests
         );
         $this->assertSame('Adding Products Error, retrying one by one', $api->logger->errors[0]);
+    }
+
+    public function testBatchRejectedForAWrongKeyIsNotResent(): void
+    {
+        // Real-Time Updates is on by default in every store view, also those without Clerk keys.
+        foreach ([
+            '{"status": "error", "type": "AuthenticationError", "message": "Invalid API key", "error_reference": ""}',
+            '{"status": "error", "type": "InternalError", "message": "An internal error occurred.", "error_reference": "x"}',
+        ] as $response) {
+            $api = $this->api([$response]);
+
+            $api->addProducts([['id' => 1], ['id' => 2]], 3);
+
+            $this->assertSame([['product/add', [1, 2], 3]], $api->requests, $response);
+            $this->assertSame(['Adding Products Error'], $api->logger->errors, $response);
+        }
     }
 
     public function testNoAnswerIsLoggedNotRetried(): void
