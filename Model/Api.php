@@ -73,13 +73,62 @@ class Api
     }
 
     /**
+     * Add several products to one store in a single request
+     *
+     * @param array[] $products
+     * @param int|string $store_id
+     * @return void
+     */
+    public function addProducts(array $products, $store_id = null)
+    {
+        $products = array_values($products);
+        if (empty($products)) {
+            return;
+        }
+        $ids = array_map(fn ($product) => $product['id'] ?? null, $products);
+
+        try {
+            // A store view without Clerk set up (Real-Time Updates is on by default) would fail on every stock change,
+            // and Clerk answers a missing private key with a ParsingError that looks like a bad product.
+            $keys = $this->getDefaultParams($store_id);
+            if ((string)($keys['key'] ?? '') === '' || (string)($keys['private_key'] ?? '') === '') {
+                $this->clerk_logger->log('Products not sent, the store view has no Clerk keys', ['ids' => $ids, 'store' => $store_id]);
+                return;
+            }
+
+            $response = $this->post('product/add', ['products' => $products], $store_id);
+            $decoded = is_string($response) ? json_decode($response, true) : null;
+            if (is_array($decoded) && ($decoded['status'] ?? null) === 'ok') {
+                $this->clerk_logger->log('Added Products', ['ids' => $ids]);
+                return;
+            }
+
+            // Clerk rejects the whole request when one product is invalid (ParsingError); resend one by one so only
+            // that one is lost. Other errors (a wrong or missing key, an internal error) would fail for every product
+            // again, and no answer at all (timeout, network) would only multiply the wait.
+            if (is_array($decoded) && ($decoded['type'] ?? null) === 'ParsingError' && count($products) > 1) {
+                $this->clerk_logger->error('Adding Products Error, retrying one by one', ['ids' => $ids, 'response' => $decoded]);
+                foreach ($products as $product) {
+                    // As a batch of one, a rejection is logged with the product's ID and Clerk's answer.
+                    $this->addProducts([$product], $store_id);
+                }
+                return;
+            }
+
+            $this->clerk_logger->error('Adding Products Error', ['ids' => $ids, 'response' => $response]);
+        } catch (\Exception $e) {
+            $this->clerk_logger->error('Adding Products Error', ['ids' => $ids, 'error' => $e->getMessage()]);
+        }
+    }
+
+    /**
      * Perform a POST request
      *
      * @param string $endpoint
      * @param array $params
      * @throws \Exception
      */
-    private function post($endpoint, $params = [], $store_id = null)
+    protected function post($endpoint, $params = [], $store_id = null)
     {
         try {
 

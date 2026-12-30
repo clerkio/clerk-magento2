@@ -6,4 +6,15 @@
             <argument name="customerSession" xsi:type="object">Magento\Customer\Model\Session\Proxy</argument>
         </arguments>
     </type>
+    <!-- Stock-only saves (PUT /V1/products/{sku}/stockItems, integrations). -->
+    <type name="Magento\CatalogInventory\Api\StockItemRepositoryInterface">
+        <plugin name="clerk_sync_stock_on_stock_item_save" type="Clerk\Clerk\Plugin\CatalogInventory\StockItemRepositorySyncPlugin"/>
+    </type>
+    <!-- Multi-Source Inventory stock changes. Ignored when MSI is not installed. sortOrder: after MSI's legacy-stock sync. -->
+    <type name="Magento\InventoryApi\Api\SourceItemsSaveInterface">
+        <plugin name="clerk_sync_stock_on_source_items_save" type="Clerk\Clerk\Plugin\Inventory\SourceItemsSyncPlugin" sortOrder="1000"/>
+    </type>
+    <type name="Magento\InventoryApi\Api\SourceItemsDeleteInterface">
+        <plugin name="clerk_sync_stock_on_source_items_delete" type="Clerk\Clerk\Plugin\Inventory\SourceItemsSyncPlugin" sortOrder="1000"/>
+    </type>
 </config>

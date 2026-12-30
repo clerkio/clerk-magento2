@@ -6,6 +6,29 @@ namespace Magento\Framework\App\Action {
     }
 }
 
+namespace Magento\Framework\App {
+    class State
+    {
+        public function getAreaCode()
+        {
+        }
+    }
+}
+
+namespace Magento\Authorization\Model {
+    interface UserContextInterface
+    {
+        const USER_TYPE_INTEGRATION = 1;
+        const USER_TYPE_ADMIN = 2;
+        const USER_TYPE_CUSTOMER = 3;
+        const USER_TYPE_GUEST = 4;
+
+        public function getUserId();
+
+        public function getUserType();
+    }
+}
+
 namespace Magento\Framework\View\Element {
     class Template
     {

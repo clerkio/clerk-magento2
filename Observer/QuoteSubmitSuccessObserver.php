@@ -43,7 +43,8 @@ class QuoteSubmitSuccessObserver implements ObserverInterface
             return;
         }
 
-        // Deferred so a slow Clerk call cannot hold checkout while the quote is still active.
-        $this->deferredProductSync->add($productIds, $order->getStoreId());
+        // Deferred so a slow Clerk call cannot hold checkout while the quote is still active. Store 0: stock is
+        // shared by every store view, so the sale changes stock in all of them, not only in the order's.
+        $this->deferredProductSync->add($productIds, 0);
     }
 }

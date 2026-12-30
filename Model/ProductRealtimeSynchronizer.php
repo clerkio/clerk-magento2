@@ -20,6 +20,18 @@ use Magento\Store\Model\StoreManagerInterface;
 class ProductRealtimeSynchronizer
 {
     /**
+     * Most products sent to Clerk in one product/add request.
+     */
+    const BATCH_SIZE = 50;
+
+    /**
+     * Product data waiting to be sent, keyed by store ID.
+     *
+     * @var array
+     */
+    protected $batch = [];
+
+    /**
      * @var ProductModelGrouped
      */
     protected $_productModelGrouped;
@@ -114,27 +126,25 @@ class ProductRealtimeSynchronizer
         }
         $this->pushed = [];
 
-        if ($storeId == 0) {
-            foreach ($product->getStoreIds() as $productStoreId) {
+        try {
+            if ($storeId == 0) {
+                $this->syncInAllStores($product);
+                return;
+            }
+
+            if ($this->isRealtimeEnabled($storeId)) {
                 try {
-                    if (!$this->storeManager->getStore($productStoreId)->isActive()) {
-                        continue;
-                    }
-                    $this->syncProductForStore($this->loadProduct($product->getId(), $productStoreId), $productStoreId);
+                    $this->syncProductForStore($this->loadProduct($product->getId(), $storeId), $storeId);
                 } catch (NoSuchEntityException $e) {
                 }
             }
-            return;
-        }
-
-        try {
-            $this->syncProductForStore($this->loadProduct($product->getId(), $storeId), $storeId);
-        } catch (NoSuchEntityException $e) {
+        } finally {
+            $this->sendBatches();
         }
     }
 
     /**
-     * Sync products by ID for a single store (order / credit memo).
+     * Sync products by ID. Store ID 0 (a stock change) updates every store each product is assigned to.
      *
      * @param int[] $productIds
      * @param int|string $storeId
@@ -144,11 +154,111 @@ class ProductRealtimeSynchronizer
     {
         $productIds = array_unique(array_filter($productIds));
         $this->pushed = [];
+        if ($storeId != 0 && !$this->isRealtimeEnabled($storeId)) {
+            return;
+        }
+
+        // One product or store that fails must not cost the others their update; the first error is rethrown at
+        // the end so the caller still logs it.
+        $error = null;
         foreach ($productIds as $productId) {
             try {
+                if ($storeId == 0) {
+                    // Only read for its store assignments; each store loads its own fresh copy.
+                    $this->syncInAllStores($this->productRepository->getById($productId));
+                    continue;
+                }
                 $this->syncProductForStore($this->loadProduct($productId, $storeId), $storeId);
             } catch (NoSuchEntityException $e) {
+            } catch (\Throwable $e) {
+                $error = $error ?: $e;
             }
+        }
+
+        try {
+            $this->sendBatches();
+        } catch (\Throwable $e) {
+            $error = $error ?: $e;
+        }
+        if ($error) {
+            throw $error;
+        }
+    }
+
+    /**
+     * @param ProductModel|ProductInterface $product
+     * @return void
+     * @throws \Throwable the first store's error, after every other store was synced
+     */
+    protected function syncInAllStores($product)
+    {
+        $error = null;
+        foreach ($product->getStoreIds() as $productStoreId) {
+            try {
+                if (!$this->storeManager->getStore($productStoreId)->isActive()) {
+                    continue;
+                }
+                // Checked before loading: a store view with Real-Time Updates off should cost nothing.
+                if (!$this->isRealtimeEnabled($productStoreId)) {
+                    continue;
+                }
+                $this->syncProductForStore($this->loadProduct($product->getId(), $productStoreId), $productStoreId);
+            } catch (NoSuchEntityException $e) {
+            } catch (\Throwable $e) {
+                $error = $error ?: $e;
+            }
+        }
+        if ($error) {
+            throw $error;
+        }
+    }
+
+    /**
+     * @param int|string $storeId
+     * @return bool
+     */
+    protected function isRealtimeEnabled($storeId)
+    {
+        return (bool)$this->scopeConfig->getValue(
+            Config::XML_PATH_PRODUCT_SYNCHRONIZATION_REAL_TIME_ENABLED,
+            ScopeInterface::SCOPE_STORE,
+            $storeId
+        );
+    }
+
+    /**
+     * Send every product collected for a store, in requests of at most BATCH_SIZE products.
+     *
+     * @param int|string $storeId
+     * @return void
+     */
+    protected function sendBatch($storeId)
+    {
+        $products = $this->batch[$storeId] ?? [];
+        unset($this->batch[$storeId]);
+        if ($products) {
+            $this->api->addProducts($products, $storeId);
+        }
+    }
+
+    /**
+     * Send every store's batch, also when an earlier store's request failed.
+     *
+     * @return void
+     * @throws \Throwable the first store's error, after every other store was sent
+     */
+    protected function sendBatches()
+    {
+        $error = null;
+        foreach (array_keys($this->batch) as $storeId) {
+            try {
+                $this->sendBatch($storeId);
+            } catch (\Throwable $e) {
+                $error = $error ?: $e;
+            }
+        }
+        if ($error) {
+            throw $error;
         }
     }
 
@@ -161,11 +271,7 @@ class ProductRealtimeSynchronizer
     {
         $this->emulation->startEnvironmentEmulation($storeId);
         try {
-            if (!$this->scopeConfig->getValue(
-                Config::XML_PATH_PRODUCT_SYNCHRONIZATION_REAL_TIME_ENABLED,
-                ScopeInterface::SCOPE_STORE,
-                $storeId
-            )) {
+            if (!$this->isRealtimeEnabled($storeId)) {
                 return;
             }
 
@@ -229,10 +335,16 @@ class ProductRealtimeSynchronizer
             }
         }
 
-        $this->api->addProduct(
-            $this->productAdapter->getInfoForItem($product, 'store', $storeId),
-            $storeId
-        );
+        // Built now, inside the store's emulation; sent in batches so a bulk stock update is a few requests, not hundreds.
+        $info = $this->productAdapter->getInfoForItem($product, 'store', $storeId);
+        if (!is_array($info) || !isset($info['id'])) {
+            // The adapter logged why; sending it would make Clerk reject the whole batch.
+            return;
+        }
+        $this->batch[$storeId][] = $info;
+        if (count($this->batch[$storeId]) >= self::BATCH_SIZE) {
+            $this->sendBatch($storeId);
+        }
     }
 
     /**
