@@ -62,6 +62,8 @@ class QuoteSubmitSuccessObserverTest extends TestCase
 
         (new QuoteSubmitSuccessObserver($deferred))->execute(new Observer($event));
 
-        $this->assertSame([[[10, 11], 3]], $deferred->added);
+        // Stock is shared by every store view, so the order's stock change goes to all of them (store 0), not only
+        // to the store view the order was placed in.
+        $this->assertSame([[[10, 11], 0]], $deferred->added);
     }
 }

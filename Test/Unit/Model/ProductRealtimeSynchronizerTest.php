@@ -241,6 +241,12 @@ class ProductRealtimeSynchronizerTest extends TestCase
             public function __construct($clerkLogger)
             {
                 $this->clerk_logger = $clerkLogger;
+                $this->scopeConfig = new class {
+                    public function getValue($path, $scope = null, $scopeId = null)
+                    {
+                        return 'key-of-store-' . $scopeId;
+                    }
+                };
             }
 
             protected function post($endpoint, $params = [], $store_id = null)

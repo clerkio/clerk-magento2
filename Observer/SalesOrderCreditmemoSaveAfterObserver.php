@@ -87,6 +87,7 @@ class SalesOrderCreditmemoSaveAfterObserver implements ObserverInterface
             return;
         }
 
-        $this->deferredProductSync->add($productIds, $storeId);
+        // Store 0: the restock is shared stock, so every store view is updated, not only the order's.
+        $this->deferredProductSync->add($productIds, 0);
     }
 }

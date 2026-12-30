@@ -88,6 +88,14 @@ class Api
         $ids = array_map(fn ($product) => $product['id'] ?? null, $products);
 
         try {
+            // A store view without Clerk set up (Real-Time Updates is on by default) would fail on every stock change,
+            // and Clerk answers a missing private key with a ParsingError that looks like a bad product.
+            $keys = $this->getDefaultParams($store_id);
+            if ((string)($keys['key'] ?? '') === '' || (string)($keys['private_key'] ?? '') === '') {
+                $this->clerk_logger->log('Products not sent, the store view has no Clerk keys', ['ids' => $ids, 'store' => $store_id]);
+                return;
+            }
+
             $response = $this->post('product/add', ['products' => $products], $store_id);
             $decoded = is_string($response) ? json_decode($response, true) : null;
             if (is_array($decoded) && ($decoded['status'] ?? null) === 'ok') {
@@ -101,7 +109,8 @@ class Api
             if (is_array($decoded) && ($decoded['type'] ?? null) === 'ParsingError' && count($products) > 1) {
                 $this->clerk_logger->error('Adding Products Error, retrying one by one', ['ids' => $ids, 'response' => $decoded]);
                 foreach ($products as $product) {
-                    $this->addProduct($product, $store_id);
+                    // As a batch of one, a rejection is logged with the product's ID and Clerk's answer.
+                    $this->addProducts([$product], $store_id);
                 }
                 return;
             }

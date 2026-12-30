@@ -33,7 +33,24 @@ class ApiAddProductsTest extends TestCase
             [['product/add', [1, 2, 3], 3], ['product/add', [1], 3], ['product/add', [2], 3], ['product/add', [3], 3]],
             $api->requests
         );
-        $this->assertSame('Adding Products Error, retrying one by one', $api->logger->errors[0]);
+        // The merchant can see which product Clerk rejected.
+        $this->assertSame(
+            [['Adding Products Error, retrying one by one', [1, 2, 3]], ['Adding Products Error', [2]]],
+            $api->logger->errorIds
+        );
+    }
+
+    public function testStoreViewWithoutBothKeysSendsNothing(): void
+    {
+        // Clerk answers a null private key with a ParsingError, which would look like a bad product.
+        foreach ([['pub', null], ['pub', ''], [null, 'priv']] as [$public, $private]) {
+            $api = $this->api(['{"status": "ok"}'], ['key' => $public, 'private_key' => $private]);
+
+            $api->addProducts([['id' => 1], ['id' => 2]], 3);
+
+            $this->assertSame([], $api->requests);
+            $this->assertSame([], $api->logger->errors);
+        }
     }
 
     public function testBatchRejectedForAWrongKeyIsNotResent(): void
@@ -72,10 +89,11 @@ class ApiAddProductsTest extends TestCase
         $this->assertSame([], $api->requests);
     }
 
-    private function api(array $responses): Api
+    private function api(array $responses, array $keys = ['key' => 'pub', 'private_key' => 'priv']): Api
     {
         $logger = new class {
             public array $errors = [];
+            public array $errorIds = [];
 
             public function log($message, $context = [])
             {
@@ -84,15 +102,30 @@ class ApiAddProductsTest extends TestCase
             public function error($message, $context = [])
             {
                 $this->errors[] = $message;
+                $this->errorIds[] = [$message, $context['ids'] ?? null];
+            }
+        };
+        $config = new class ($keys) {
+            public function __construct(private array $keys)
+            {
+            }
+
+            public function getValue($path, $scope = null, $scopeId = null)
+            {
+                return [
+                    \Clerk\Clerk\Model\Config::XML_PATH_PUBLIC_KEY => $this->keys['key'],
+                    \Clerk\Clerk\Model\Config::XML_PATH_PRIVATE_KEY => $this->keys['private_key'],
+                ][$path] ?? null;
             }
         };
 
-        return new class ($responses, $logger) extends Api {
+        return new class ($responses, $logger, $config) extends Api {
             public array $requests = [];
 
-            public function __construct(private array $responses, $logger)
+            public function __construct(private array $responses, $logger, $config)
             {
                 $this->clerk_logger = $logger;
+                $this->scopeConfig = $config;
             }
 
             public function __get($name)
